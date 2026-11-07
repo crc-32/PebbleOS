@@ -689,6 +689,14 @@
       "ifdefs": [
         "CONFIG_TOUCH"
       ]
+    },
+    {
+      "id": -103,
+      "enum": "INDEX",
+      "md_fn": "index_app_get_info",
+      "ifdefs": [
+        "CONFIG_APP_INDEX"
+      ]
     }
   ]
 }
