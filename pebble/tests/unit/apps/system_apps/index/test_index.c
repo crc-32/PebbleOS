@@ -344,3 +344,17 @@ PBL_TEST(index, collapse_newlines) {
   index_layout_collapse_newlines(text);
   pbl_test_assert_str_eq(text, "");
 }
+
+PBL_TEST(index, utf8_trim_drops_a_cut_character) {
+  char cut[] = "ab\xE2\x82";
+  index_utf8_trim(cut);
+  pbl_test_assert_str_eq(cut, "ab");
+
+  char whole[] = "ab\xE2\x82\xAC";
+  index_utf8_trim(whole);
+  pbl_test_assert_str_eq(whole, "ab\xE2\x82\xAC");
+
+  char ascii[] = "abc";
+  index_utf8_trim(ascii);
+  pbl_test_assert_str_eq(ascii, "abc");
+}

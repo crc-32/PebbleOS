@@ -150,7 +150,9 @@ static void prv_tick(struct pbl_tm *tick_time, TimeUnits units_changed) {
 static void prv_quick_launch(void *data) {
   IndexApp *app = data;
   app->quick_timer = nullptr;
-  index_protocol_record(app, nullptr);
+  if (!app->recording) {
+    index_protocol_record(app, nullptr);
+  }
 }
 
 static void prv_init(void) {
