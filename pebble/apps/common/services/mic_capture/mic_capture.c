@@ -7,6 +7,7 @@
 #include <pbl/kernel/malloc.h>
 #include <pbl/kernel/mutex.h>
 
+#include <pebble/process_management/app_install_manager.h>
 #include <pebble/process_management/app_manager.h>
 #include <pebble/process_management/pebble_process_md.h>
 #include <pebble/services/blob_db/app_db.h>
@@ -48,6 +49,12 @@ PBL_WIRE_USER_CHANNEL_DEFINE(mic_capture_chan);
 static void prv_post(enum mic_capture_event_type type, uint32_t session,
                      MicCaptureStopReason reason) {
   pbl_wire_publish(&mic_capture_chan, mic_capture_event_datum(session, type, reason));
+}
+
+// Built-in apps have no app_db record; they may always use the mic
+static bool prv_granted(const Uuid *uuid) {
+  return app_install_id_from_system(app_install_get_id_for_uuid(uuid)) ||
+         app_db_microphone_granted(uuid);
 }
 
 //! @return whether a capture was stopped. `buffers` is set for prv_release(), or to nullptr
@@ -142,7 +149,7 @@ int32_t mic_capture_service_start(PebbleTask task) {
   pbl_mutex_unlock(&s_lock);
   if (busy)
     return -MicCaptureStartErrBusy;
-  if (!app_db_microphone_granted(&md->uuid))
+  if (!prv_granted(&md->uuid))
     return -MicCaptureStartErrPermissionDenied;
   MicCaptureBuffers *buffers = pbl_malloc(sizeof(*buffers));
   if (!buffers)
