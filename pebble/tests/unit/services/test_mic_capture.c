@@ -77,6 +77,10 @@ bool mic_source_start(MicDataHandlerCB handler, void *context, int16_t *buffer, 
   return true;
 }
 
+AppInstallId app_manager_get_current_app_id(void) {
+  return 0;
+}
+
 void mic_source_stop(void) {
   s_running = false;
   s_handler = nullptr;
