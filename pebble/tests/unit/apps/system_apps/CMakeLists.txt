@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 add_subdirectory(health)
+add_subdirectory(index)
 add_subdirectory(launcher)
 add_subdirectory(music)
 add_subdirectory(notifications)
