@@ -167,7 +167,7 @@ static void prv_init(void) {
   IndexApp *app = app_zalloc_check(sizeof(*app));
   app_state_set_user_data(app);
   // All bulk state is one block in the volatile heap, freed on exit.
-  app->store = index_bulk_alloc(sizeof(*app->store));
+  app->store = app_malloc(sizeof(*app->store));
   PBL_ASSERTN(app->store);
   memset(app->store, 0, sizeof(*app->store));
 
@@ -197,7 +197,7 @@ static void prv_deinit(void) {
   app_timer_cancel(app->quick_timer);
   index_protocol_deinit(app);
   index_feed_deinit(app);
-  index_bulk_free(app->store);
+  app_free(app->store);
   app->store = nullptr;
 }
 

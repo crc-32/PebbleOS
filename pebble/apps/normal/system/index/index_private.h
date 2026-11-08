@@ -11,7 +11,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include <kernel/volatile_heap.h>
 #include <pebble/applib/app_malloc.h>
 #include <pebble/applib/app_timer.h>
 #include <pebble/applib/graphics/fonts.h>
@@ -29,23 +28,9 @@
 #define INDEX_WAVE_BARS    31
 
 // 8 kHz 4-bit ADPCM is 4 KB/s. The spool holds the longest recording with two seconds to spare.
-#ifdef CONFIG_KERNEL_VOLATILE_HEAP
-#define INDEX_MAX_RECORDING_MS (5 * 60 * 1000)
-#else
 #define INDEX_MAX_RECORDING_MS (10 * 1000)
-#endif
-#define INDEX_SPOOL_SIZE ((INDEX_MAX_RECORDING_MS / 1000 + 2) * 4096)
-#define INDEX_CHUNK      2000
-
-// Bulk state goes in PSRAM. Without it (the emulator) the kernel heap is too small for the
-// spool: the app heap holds it all instead.
-#ifdef CONFIG_KERNEL_VOLATILE_HEAP
-#define index_bulk_alloc kernel_volatile_malloc
-#define index_bulk_free  kernel_volatile_free
-#else
-#define index_bulk_alloc app_malloc
-#define index_bulk_free  app_free
-#endif
+#define INDEX_SPOOL_SIZE       ((INDEX_MAX_RECORDING_MS / 1000 + 2) * 4096)
+#define INDEX_CHUNK            2000
 
 typedef enum {
   IndexPhaseIdle,
@@ -62,7 +47,7 @@ typedef enum {
   IndexScrollFling, //!< a drag let go fast
 } IndexScrollKind;
 
-//! Bulk state, in the volatile heap (PSRAM) while the app is open.
+//! Bulk state, on the app heap.
 typedef struct {
   // A turn adds two entries to a page trimmed below INDEX_CAPACITY.
   IndexItem items[INDEX_CAPACITY + 1];

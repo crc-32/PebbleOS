@@ -439,6 +439,9 @@ static int32_t prv_tuple_int(const Tuple *t) {
 
 static void prv_received(DictionaryIterator *iter, void *context) {
   IndexApp *app = context;
+  if (!app->ready) {
+    PBL_LOG_INFO("Phone ready");
+  }
   app->ready = true;
   prv_cancel(&app->ready_timer);
   const Tuple *cmd_tuple = dict_find(iter, KEY_CMD);
@@ -527,7 +530,7 @@ static void prv_sent(DictionaryIterator *iter, void *context) {
 }
 
 static void prv_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
-  PBL_LOG_DBG("Outbox failed: %d", (int)reason);
+  PBL_LOG_WRN("Outbox failed: %d", (int)reason);
   prv_sent(iter, context);
 }
 
