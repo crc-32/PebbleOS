@@ -19,7 +19,6 @@
 #include <pebble/applib/app_launch_reason.h>
 #include <pebble/applib/app_malloc.h>
 #include <pebble/applib/tick_timer_service.h>
-#include <pebble/applib/touch_service.h>
 #include <pebble/apps/system/index.h>
 #include <pebble/process_state/app_state/app_state.h>
 #include <pebble/ui/app_window_stack.h>
@@ -28,11 +27,6 @@
 #define SELECT_GESTURE_CLICK_HOLD "short long"
 #define SCROLL_REPEAT_MS          180
 #define QUICK_LAUNCH_DELAY_MS     300
-// Touch, as the system's recognizers: a swipe right is Back.
-#define SWIPE_MIN_PX 30
-#define SWIPE_MS     300
-#define TAP_SLOP_PX  8
-#define DRAG_MIN_PX  3
 
 IndexApp *index_app(void) {
   return app_state_get_user_data();
@@ -66,87 +60,23 @@ static void prv_down(ClickRecognizerRef recognizer, void *context) {
   prv_scroll(context, true);
 }
 
+//! Back drops a recording and keeps Index open; otherwise it exits.
+static void prv_back(ClickRecognizerRef recognizer, void *context) {
+  IndexApp *app = context;
+  if (app->recording) {
+    index_protocol_cancel_recording(app);
+  } else {
+    app_window_stack_pop_all(true);
+  }
+}
+
 static void prv_click_config(void *context) {
+  window_single_click_subscribe(BUTTON_ID_BACK, prv_back);
   window_single_click_subscribe(BUTTON_ID_SELECT, prv_select);
   window_multi_click_subscribe(BUTTON_ID_SELECT, 2, 2, 0, true, prv_select_double);
   window_single_repeating_click_subscribe(BUTTON_ID_UP, SCROLL_REPEAT_MS, prv_up);
   window_single_repeating_click_subscribe(BUTTON_ID_DOWN, SCROLL_REPEAT_MS, prv_down);
 }
-
-// Touch
-////////////////////////////////////////////////////////////////////////////////
-
-#ifdef CONFIG_TOUCH
-typedef struct {
-  bool down;
-  bool dragging;
-  GPoint start;
-  GPoint last;
-  uint64_t start_ms;
-  int16_t start_offset;
-} TouchState;
-
-static TouchState s_touch;
-
-static void prv_touch(const TouchEvent *event, void *context) {
-  IndexApp *app = context;
-  TouchState *t = &s_touch;
-  const GPoint point = GPoint(event->x, event->y);
-  if (event->type == TouchEvent_Touchdown) {
-    if (!index_feed_busy(app)) {
-      index_feed_stop_scroll(app);
-    }
-    *t = (TouchState){
-      .down = true,
-      .start = point,
-      .last = point,
-      .start_ms = pbl_uptime_ms(),
-      .start_offset = app->offset,
-    };
-    return;
-  }
-  if (!t->down) {
-    return;
-  }
-  const int16_t dx = point.x - t->start.x;
-  const int16_t dy = point.y - t->start.y;
-  if (event->type == TouchEvent_PositionUpdate) {
-    t->last = point;
-    index_feed_track(app, point.y, pbl_uptime_ms());
-    // Mostly sideways is a swipe, not a drag.
-    if (!index_feed_busy(app) &&
-        (t->dragging || (PBL_ABS(dy) > DRAG_MIN_PX && PBL_ABS(dy) >= PBL_ABS(dx)))) {
-      t->dragging = true;
-      index_feed_scroll_by_drag(app, t->start_offset - dy);
-    }
-    return;
-  }
-  // Liftoff
-  t->down = false;
-  if (dx >= SWIPE_MIN_PX && 2 * PBL_ABS(dy) < dx && pbl_uptime_ms() - t->start_ms <= SWIPE_MS) {
-    app_window_stack_pop_all(true);
-    return;
-  }
-  if (t->dragging) {
-    index_feed_fling(app, pbl_uptime_ms());
-    return;
-  }
-  const bool tap = PBL_ABS(dx) <= TAP_SLOP_PX && PBL_ABS(dy) <= TAP_SLOP_PX;
-  if (!tap) {
-    return;
-  }
-  if (app->phase == IndexPhaseListening) {
-    // While recording, the X drops it; a tap anywhere else ends it.
-    if (index_feed_hit_cancel(app, t->start)) {
-      index_protocol_cancel_recording(app);
-    } else {
-      index_protocol_record(app, nullptr);
-    }
-  } else if (!index_feed_busy(app) && index_feed_hit_dock(app, t->start)) {
-    index_protocol_record(app, nullptr);
-  }
-}
-#endif
 
 // App
 ////////////////////////////////////////////////////////////////////////////////
@@ -178,11 +108,6 @@ static void prv_init(void) {
   app_window_stack_push(&app->window, true);
   tick_timer_service_subscribe(MINUTE_UNIT, prv_tick);
 
-#ifdef CONFIG_TOUCH
-  app_touch_navigation_enable(false);
-  touch_service_subscribe(prv_touch, app);
-#endif
-
   if (app_launch_reason() == APP_LAUNCH_QUICK_LAUNCH) {
     app->quick_timer = app_timer_register(QUICK_LAUNCH_DELAY_MS, prv_quick_launch, app);
   }
@@ -190,9 +115,6 @@ static void prv_init(void) {
 
 static void prv_deinit(void) {
   IndexApp *app = index_app();
-#ifdef CONFIG_TOUCH
-  touch_service_unsubscribe();
-#endif
   tick_timer_service_unsubscribe();
   app_timer_cancel(app->quick_timer);
   index_protocol_deinit(app);
