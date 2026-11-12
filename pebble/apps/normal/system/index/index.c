@@ -96,7 +96,7 @@ static void prv_quick_launch(void *data) {
 static void prv_init(void) {
   IndexApp *app = app_zalloc_check(sizeof(*app));
   app_state_set_user_data(app);
-  // All bulk state is one block in the volatile heap, freed on exit.
+  // All bulk state is one block in the app heap, freed on exit.
   app->store = app_malloc(sizeof(*app->store));
   PBL_ASSERTN(app->store);
   memset(app->store, 0, sizeof(*app->store));
@@ -139,7 +139,7 @@ const PebbleProcessMd *index_app_get_info(void) {
               {0xf7, 0x7f, 0xce, 0x2d, 0x60, 0x16, 0x47, 0xd5, 0x84, 0xdb, 0x98, 0x43, 0x35, 0x03,
                0x96, 0x81},
         },
-    .name = i18n_noop("Index"),
+    .name = pbl_i18n_noop("Index"),
     .icon_resource_id = RESOURCE_ID_MIC_BANNER_ICON,
   };
   return (const PebbleProcessMd *)&s_index_app_info;
