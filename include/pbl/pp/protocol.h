@@ -62,6 +62,7 @@ struct PBL_PACKED pbl_pp_header {
 #define PBL_PP_ENDPOINT_AUDIO                0x2710
 #define PBL_PP_ENDPOINT_VOICE                0x2af8
 #define PBL_PP_ENDPOINT_TIMELINE_ACTION      0x2cb0
+#define PBL_PP_ENDPOINT_INDEX                0x2ee0
 #define PBL_PP_ENDPOINT_APP_ORDER            0xabcd
 #define PBL_PP_ENDPOINT_BLOB_DB              0xb1db
 #define PBL_PP_ENDPOINT_BLOB_DB2             0xb2db
