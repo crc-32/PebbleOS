@@ -8,83 +8,197 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <pbl/kernel/time.h>
+#include <pbl/kernel/malloc.h>
+#include <pbl/kernel/mutex.h>
+#include <pbl/kernel/work.h>
 #include <pbl/logging/logging.h>
-#include <pbl/util/base64.h>
+#include <pbl/pp/endpoint.h>
+#include <pbl/pp/send.h>
+#include <pbl/pp/session.h>
 #include <pbl/util/math.h>
 
 #include <pebble/applib/app_light.h>
-#include <pebble/applib/app_message/app_message.h>
 #include <pebble/applib/mic_capture.h>
+#include <pebble/apps/system/index.h>
+#include <pebble/core/pebble_tasks.h>
+#include <pebble/process_management/app_manager.h>
+#include <pebble/process_management/process_manager.h>
+#include <pebble/services/audio_endpoint.h>
+#include <pebble/services/voice/voice_speex.h>
+#include <pebble/services/voice_endpoint.h>
 
-// The Index watchapp's AppMessage protocol, shared with CoreApp's IndexWatchCompanion.
-#define KEY_CMD  10000
-#define KEY_TEXT 10001
-#define KEY_SEQ  10002
-#define KEY_ID   10003
-//! Moddable's ready handshake: the phone answers it, then pushes the feed.
-#define KEY_READY 15025
-
+// The Index endpoint, shared with libpebble3's IndexWatchPacket. Little endian; strings run
+// to the end of the message, unterminated. Each message starts with the protocol version and its
+// command, and all but the feed's go on with the request they belong to. A recording is an audio
+// stream voice session, and its request that session's ID.
+#define PROTOCOL_VERSION 1
 enum {
-  CMD_QUESTION = 1,
-  CMD_ANSWER = 2,
-  CMD_ERROR = 3,
-  CMD_AUDIO = 6,
-  CMD_AUDIO_END = 7,
-  CMD_ACK = 8,
-  CMD_RESEND = 9,
-  CMD_DONE = 10,
-  CMD_FEED = 11,
-  CMD_FEED_PAGE = 12,
-  CMD_CONFIRM = 13,
+  CMD_QUESTION = 1,   //!< phone: text
+  CMD_ANSWER = 2,     //!< phone: a card's Dictionary
+  CMD_ERROR = 3,      //!< phone: text
+  CMD_SUBMIT = 7,     //!< watch: the ring button sequence the recording is routed as, if any
+  CMD_FEED = 11,      //!< phone: index, count, then that turn's Dictionary
+  CMD_FEED_PAGE = 12, //!< watch: the turns back from the latest, in place of a request
+  CMD_CONFIRM = 13,   //!< watch: the recording (int32), then the tool call
+
+  // Never on the wire: what the voice and audio endpoints tell of our stream.
+  CMD_STREAM_SETUP = 0xF0,   //!< the voice endpoint's result
+  CMD_STREAM_STOPPED = 0xF1, //!< the phone stopped it
 };
 
-#define INBOX_SIZE   1024
-#define OUTBOX_SIZE  (INDEX_CHUNK * 4 / 3 + 64)
-#define POLL_MS      70
-#define END_RETRY_MS 1500
+#define HEADER_SIZE 4
+#define GESTURE_MAX 32
+#define INBOX_MAX   8
+//! Zeroed bytes after a message: its text is terminated, and a Tuple cut short stays in it.
+#define INBOX_SLACK 8
+#define POLL_MS     70
 // Past these the phone is taken as gone: until it has the whole recording, then per step.
-#define SPOOL_MS       60000
-#define REPLY_MS       35000
-#define PAGE_MS        5000
-#define READY_RETRY_MS 3000
+#define SPOOL_MS      60000
+#define REPLY_MS      35000
+#define PAGE_MS       5000
+#define FEED_RETRY_MS 3000
+//! The voice session is asked for again until the phone answers.
+#define SETUP_RETRY_MS 3000
 
-static uint64_t prv_now(void) {
-  return pbl_uptime_ms();
+// The inbox
+////////////////////////////////////////////////////////////////////////////////
+
+//! A message on its way from SysWorkq to the app, on the kernel heap.
+typedef struct IndexMessage {
+  struct IndexMessage *next;
+  uint16_t length;
+  uint8_t data[];
+} IndexMessage;
+
+static PBL_MUTEX_DEFINE(s_inbox_lock);
+static IndexMessage *s_inbox;
+static uint8_t s_inbox_count;
+static bool s_inbox_open;   //!< Index runs and reads it
+static bool s_inbox_posted; //!< a drain is on its way to the app
+
+static void prv_received(IndexApp *app, const uint8_t *data, size_t length);
+
+static bool prv_index_runs(void) {
+  return app_manager_get_current_app_md() == index_app_get_info();
+}
+
+static IndexMessage *prv_inbox_take_locked(void) {
+  IndexMessage *messages = s_inbox;
+  s_inbox = nullptr;
+  s_inbox_count = 0;
+  s_inbox_posted = false;
+  return messages;
+}
+
+static void prv_inbox_set_open(bool open) {
+  pbl_mutex_lock(&s_inbox_lock, PBL_FOREVER);
+  IndexMessage *messages = prv_inbox_take_locked();
+  s_inbox_open = open;
+  pbl_mutex_unlock(&s_inbox_lock);
+  while (messages) {
+    IndexMessage *next = messages->next;
+    pbl_free(messages);
+    messages = next;
+  }
+}
+
+static void prv_inbox_drain(void *unused) {
+  // An app killed leaves the inbox open: this may run in the next one.
+  if (!prv_index_runs()) {
+    return;
+  }
+  pbl_mutex_lock(&s_inbox_lock, PBL_FOREVER);
+  IndexMessage *messages = s_inbox_open ? prv_inbox_take_locked() : nullptr;
+  pbl_mutex_unlock(&s_inbox_lock);
+  while (messages) {
+    IndexMessage *next = messages->next;
+    prv_received(index_app(), messages->data, messages->length);
+    pbl_free(messages);
+    messages = next;
+  }
+}
+
+//! SysWorkq. Dropped unless Index runs and keeps up.
+static void prv_inbox_put(const uint8_t *data, size_t length) {
+  if (length == 0 || length > UINT16_MAX || !prv_index_runs()) {
+    return;
+  }
+  IndexMessage *message = pbl_zalloc(sizeof(*message) + length + INBOX_SLACK);
+  if (!message) {
+    return;
+  }
+  message->length = length;
+  memcpy(message->data, data, length);
+
+  pbl_mutex_lock(&s_inbox_lock, PBL_FOREVER);
+  const bool kept = s_inbox_open && s_inbox_count < INBOX_MAX;
+  bool post = false;
+  if (kept) {
+    IndexMessage **tail = &s_inbox;
+    while (*tail) {
+      tail = &(*tail)->next;
+    }
+    *tail = message;
+    s_inbox_count++;
+    post = !s_inbox_posted;
+    s_inbox_posted = true;
+  }
+  pbl_mutex_unlock(&s_inbox_lock);
+  if (!kept) {
+    PBL_LOG_WRN("Message %d dropped", data[1]);
+    pbl_free(message);
+  } else if (post) {
+    process_manager_call(PebbleTask_App, prv_inbox_drain, nullptr);
+  }
+}
+
+static void prv_endpoint_handler(struct pbl_pp_session *session, const uint8_t *data,
+                                 size_t length) {
+  if (length < 2 || data[1] >= CMD_STREAM_SETUP) {
+    return;
+  }
+  if (data[0] != PROTOCOL_VERSION) {
+    PBL_LOG_WRN("Phone speaks version %d, not %d", data[0], PROTOCOL_VERSION);
+    return;
+  }
+  prv_inbox_put(data, length);
+}
+
+PBL_PP_ENDPOINT_DEFINE(PBL_PP_ENDPOINT_INDEX, prv_endpoint_handler);
+
+static void prv_put_stream_news(uint8_t cmd, AudioEndpointSessionId session_id, uint8_t value) {
+  const uint8_t message[] = {PROTOCOL_VERSION, cmd, session_id & 0xFF, session_id >> 8, value};
+  prv_inbox_put(message, sizeof(message));
+}
+
+void index_app_handle_stream_setup_result(AudioEndpointSessionId session_id, uint8_t result) {
+  prv_put_stream_news(CMD_STREAM_SETUP, session_id, result);
+}
+
+static void prv_stream_stopped_bg(void *data) {
+  prv_put_stream_news(CMD_STREAM_STOPPED, (uintptr_t)data, 0);
+}
+
+//! Called by the audio endpoint with its lock held, which a stop on the app task waits on.
+static void prv_stream_stopped(AudioEndpointSessionId session_id) {
+  pbl_sys_work_call(prv_stream_stopped_bg, (void *)(uintptr_t)session_id);
 }
 
 // Writing
 ////////////////////////////////////////////////////////////////////////////////
 
-static DictionaryIterator *prv_begin(IndexApp *app) {
-  DictionaryIterator *iter;
-  if (!app->ready || app->outbox_busy || app_message_outbox_begin(&iter) != APP_MSG_OK) {
-    return nullptr;
-  }
-  return iter;
+static size_t prv_header(uint8_t *message, uint8_t cmd, uint16_t value) {
+  message[0] = PROTOCOL_VERSION;
+  message[1] = cmd;
+  message[2] = value & 0xFF;
+  message[3] = value >> 8;
+  return HEADER_SIZE;
 }
 
-static void prv_int(DictionaryIterator *iter, uint32_t key, int32_t value) {
-  const uint8_t width = (value >= INT8_MIN && value <= INT8_MAX)     ? 1
-                        : (value >= INT16_MIN && value <= INT16_MAX) ? 2
-                                                                     : 4;
-  if (width == 1) {
-    const int8_t v = value;
-    dict_write_int(iter, key, &v, 1, true);
-  } else if (width == 2) {
-    const int16_t v = value;
-    dict_write_int(iter, key, &v, 2, true);
-  } else {
-    dict_write_int(iter, key, &value, 4, true);
-  }
-}
-
-static bool prv_send(IndexApp *app) {
-  if (app_message_outbox_send() != APP_MSG_OK) {
-    return false;
-  }
-  app->outbox_busy = true;
-  return true;
+static bool prv_send(const uint8_t *message, size_t length) {
+  struct pbl_pp_session *session = pbl_pp_session_get_system();
+  return session && pbl_pp_send(session, PBL_PP_ENDPOINT_INDEX, message, length,
+                                PBL_PP_DEFAULT_TIMEOUT_MS) == 0;
 }
 
 // The request
@@ -95,24 +209,22 @@ static void prv_cancel(AppTimer **timer) {
   *timer = nullptr;
 }
 
-//! Nothing of the request is left running.
+//! Nothing of the request is left running. A stream stopped before its submit is dropped by the
+//! phone.
 static void prv_end_request(IndexApp *app) {
-  if (app->recording) {
-    app->recording = false;
-    index_audio_stop(app);
-  }
+  app->recording = false;
   prv_cancel(&app->record_timer);
   prv_cancel(&app->poll_timer);
   prv_cancel(&app->reply_timer);
-  prv_cancel(&app->end_timer);
+  prv_cancel(&app->drain_timer);
+  prv_cancel(&app->setup_timer);
   index_audio_free(app);
+  if (app->stream_open) {
+    app->stream_open = false;
+    audio_endpoint_stop_transfer(app->request);
+  }
+  app->accepted = false;
   app->request = 0;
-}
-
-static void prv_start_request(IndexApp *app) {
-  prv_end_request(app);
-  app->request = app->next_request;
-  app->next_request = app->next_request % 30000 + 1;
 }
 
 static void prv_reply_timeout(void *data) {
@@ -130,52 +242,60 @@ static void prv_await_reply(IndexApp *app, uint32_t ms) {
   app->reply_timer = app_timer_register(ms, prv_reply_timeout, app);
 }
 
-static void prv_end_retry(void *data) {
+//! Asks the phone for the voice session the recording streams in, until it answers.
+static void prv_setup_stream(void *data) {
   IndexApp *app = data;
-  app->end_timer = nullptr;
-  index_protocol_pump(app);
+  app->setup_timer = nullptr;
+  if (!app->stream_open || app->accepted) {
+    return;
+  }
+  if (pbl_pp_session_get_system()) {
+    AudioTransferInfoSpeex info = app->transfer_info;
+    Uuid uuid = index_app_get_info()->uuid;
+    voice_endpoint_setup_session(VoiceEndpointSessionTypeAudioStream, app->request, &info, &uuid);
+  }
+  app->setup_timer = app_timer_register(SETUP_RETRY_MS, prv_setup_stream, app);
 }
 
-//! One message at a time, as the link frees: the next chunk, or the end again.
+//! As much of the spool as the link takes; then, the recording over, its submit and the stop.
 void index_protocol_pump(IndexApp *app) {
-  if (!app->spool || !app->request) {
+  if (!app->spool || !app->stream_open || !app->accepted || !pbl_pp_session_get_system()) {
     return;
   }
-  if (app->spool_sent < app->spool_len) {
-    DictionaryIterator *iter = prv_begin(app);
-    if (!iter) {
+  while (app->spool_sent < app->spool_len) {
+    uint8_t *frame = app->spool + app->spool_sent;
+    if (!audio_endpoint_add_frame(app->request, frame + 1, frame[0])) {
       return;
     }
-    const int32_t count = PBL_MIN(INDEX_CHUNK, app->spool_len - app->spool_sent);
-    pbl_base64_encode(app->store->base64, sizeof(app->store->base64), app->spool + app->spool_sent,
-                      count);
-    prv_int(iter, KEY_CMD, CMD_AUDIO);
-    prv_int(iter, KEY_ID, app->request);
-    prv_int(iter, KEY_SEQ, app->spool_sent);
-    dict_write_cstring(iter, KEY_TEXT, app->store->base64);
-    if (prv_send(app)) {
-      app->spool_sent += count;
-    }
+    app->spool_sent += 1 + frame[0];
+  }
+  if (app->recording) {
     return;
   }
-  if (app->recording || (app->end_sent_ms && prv_now() - app->end_sent_ms < END_RETRY_MS)) {
-    return;
-  }
-  DictionaryIterator *iter = prv_begin(app);
-  if (!iter) {
-    return;
-  }
-  prv_int(iter, KEY_CMD, CMD_AUDIO_END);
-  prv_int(iter, KEY_ID, app->request);
-  prv_int(iter, KEY_SEQ, app->spool_len);
+  uint8_t message[HEADER_SIZE + GESTURE_MAX];
+  size_t length = prv_header(message, CMD_SUBMIT, app->request);
   if (app->gesture) {
-    dict_write_cstring(iter, KEY_TEXT, app->gesture);
+    const size_t gesture_length = PBL_MIN(strlen(app->gesture), (size_t)GESTURE_MAX);
+    memcpy(message + length, app->gesture, gesture_length);
+    length += gesture_length;
   }
-  if (prv_send(app)) {
-    // Again until DONE: the end, or the reply, may be lost.
-    app->end_sent_ms = prv_now();
-    prv_cancel(&app->end_timer);
-    app->end_timer = app_timer_register(END_RETRY_MS, prv_end_retry, app);
+  if (!prv_send(message, length)) {
+    return;
+  }
+  app->stream_open = false;
+  audio_endpoint_stop_transfer(app->request);
+  index_audio_free(app);
+  prv_cancel(&app->drain_timer);
+  prv_await_reply(app, REPLY_MS);
+}
+
+//! After the recording, until the phone has all of it.
+static void prv_drain(void *data) {
+  IndexApp *app = data;
+  app->drain_timer = nullptr;
+  index_protocol_pump(app);
+  if (app->spool && app->stream_open && !app->recording) {
+    app->drain_timer = app_timer_register(POLL_MS, prv_drain, app);
   }
 }
 
@@ -191,9 +311,8 @@ void index_protocol_end_recording(IndexApp *app) {
   prv_cancel(&app->poll_timer);
   index_audio_stop(app);
   index_feed_recording_stopped(app);
-  app->end_sent_ms = 0;
   prv_await_reply(app, SPOOL_MS);
-  index_protocol_pump(app);
+  prv_drain(app);
 }
 
 static void prv_record_timeout(void *data) {
@@ -202,7 +321,7 @@ static void prv_record_timeout(void *data) {
   index_protocol_end_recording(app);
 }
 
-//! Every POLL_MS while recording: a waveform bar, more to spool, and listening for the end.
+//! Every POLL_MS while recording: a waveform bar, more to stream, and listening for the end.
 static void prv_poll(void *data) {
   IndexApp *app = data;
   app->poll_timer = nullptr;
@@ -222,20 +341,21 @@ static void prv_poll(void *data) {
 
 //! Allows the call the last answer asked about; the phone answers with what the agent did.
 static void prv_confirm(IndexApp *app) {
-  char call[INDEX_CONFIRM_SIZE];
-  strncpy(call, app->confirm, sizeof(call));
+  uint8_t message[HEADER_SIZE + sizeof(int32_t) + INDEX_CONFIRM_SIZE];
+  const size_t call_length = strnlen(app->confirm, INDEX_CONFIRM_SIZE);
   const int32_t rid = app->confirm_rid;
+  prv_end_request(app);
+  app->request = 0x8000 | app->next_confirm;
+  app->next_confirm = (app->next_confirm + 1) & 0x7FFF;
+  size_t length = prv_header(message, CMD_CONFIRM, app->request);
+  for (unsigned i = 0; i < sizeof(rid); i++) {
+    message[length++] = (uint32_t)rid >> (8 * i);
+  }
+  memcpy(message + length, app->confirm, call_length);
+  length += call_length;
   app->confirm[0] = '\0';
   index_feed_listen(app, false);
-  prv_start_request(app);
-  DictionaryIterator *iter = prv_begin(app);
-  if (iter) {
-    prv_int(iter, KEY_CMD, CMD_CONFIRM);
-    prv_int(iter, KEY_ID, app->request);
-    prv_int(iter, KEY_SEQ, rid);
-    dict_write_cstring(iter, KEY_TEXT, call);
-  }
-  if (!iter || !prv_send(app)) {
+  if (!prv_send(message, length)) {
     prv_end_request(app);
     index_feed_failed(app, "I can't reach your phone");
     return;
@@ -255,13 +375,17 @@ void index_protocol_record(IndexApp *app, const char *gesture) {
     prv_confirm(app);
     return;
   }
-  prv_start_request(app);
+  prv_end_request(app);
   app->feed_offset = 0; // the phone's next feed is the latest again
   app->gesture = gesture;
-  app->spool_sent = 0;
-  app->end_sent_ms = 0;
   app->recording = true;
-  const int result = index_audio_start(app);
+  int result = index_audio_start(app);
+  if (result == MicCaptureStartOk) {
+    app->request = audio_endpoint_setup_transfer(prv_stream_stopped);
+    if (app->request == AUDIO_ENDPOINT_SESSION_INVALID_ID) {
+      result = MicCaptureStartErrBusy;
+    }
+  }
   if (result != MicCaptureStartOk) {
     PBL_LOG_WRN("Mic capture failed: %d", result);
     prv_end_request(app);
@@ -272,6 +396,9 @@ void index_protocol_record(IndexApp *app, const char *gesture) {
                                     : "I can't listen right now.");
     return;
   }
+  app->stream_open = true;
+  voice_speex_get_transfer_info(&app->transfer_info);
+  prv_setup_stream(app);
   index_feed_listen(app, true);
   app->record_timer = app_timer_register(INDEX_MAX_RECORDING_MS, prv_record_timeout, app);
   app->poll_timer = app_timer_register(POLL_MS, prv_poll, app);
@@ -288,6 +415,11 @@ void index_protocol_cancel_recording(IndexApp *app) {
 // The feed
 ////////////////////////////////////////////////////////////////////////////////
 
+static bool prv_send_page(int16_t offset) {
+  uint8_t message[HEADER_SIZE];
+  return prv_send(message, prv_header(message, CMD_FEED_PAGE, offset));
+}
+
 static void prv_page_timeout(void *data) {
   IndexApp *app = data;
   app->page_timer = nullptr;
@@ -299,12 +431,7 @@ void index_protocol_page(IndexApp *app, bool down) {
   if (want < 0 || app->page_wanted >= 0 || index_feed_busy(app)) {
     return;
   }
-  DictionaryIterator *iter = prv_begin(app);
-  if (iter) {
-    prv_int(iter, KEY_CMD, CMD_FEED_PAGE);
-    prv_int(iter, KEY_SEQ, want);
-  }
-  if (!iter || !prv_send(app)) {
+  if (!prv_send_page(want)) {
     index_feed_show_notice(app, "Connect your phone for more.");
     return;
   }
@@ -321,34 +448,8 @@ void index_protocol_turn_idle(IndexApp *app) {
   }
 }
 
-//! Parses a card into `item`, as a plain reply of the raw text if it isn't one.
-static void prv_card_item(const char *json, size_t len, IndexItem *item, char *confirm,
-                          size_t confirm_size, int32_t *rid) {
-  IndexCard card = {
-    .text = item->text,
-    .text_size = sizeof(item->text),
-    .confirm = confirm,
-    .confirm_size = confirm_size,
-  };
-  if (index_json_parse_card(json, len, &card)) {
-    item->type = card.widget == IndexWidgetNone ? IndexItemReply : IndexItemCard;
-    item->widget = card.widget;
-    if (rid) {
-      *rid = card.rid;
-    }
-    index_layout_collapse_newlines(item->text);
-  } else {
-    item->type = IndexItemReply;
-    item->widget = IndexWidgetNone;
-    index_feed_set_text(item, json);
-    if (confirm_size) {
-      confirm[0] = '\0';
-    }
-  }
-}
-
-static void prv_feed_turn(IndexApp *app, int32_t index, int32_t count, const char *text,
-                          size_t len) {
+static void prv_feed_turn(IndexApp *app, int32_t index, int32_t count, const uint8_t *dict,
+                          size_t size) {
   IndexStore *store = app->store;
   if (count <= 0) {
     store->staged_count = 0;
@@ -389,7 +490,7 @@ static void prv_feed_turn(IndexApp *app, int32_t index, int32_t count, const cha
     .confirm = confirm,
     .confirm_size = sizeof(confirm),
   };
-  if (!index_json_parse_turn(text, len, question->text, sizeof(question->text), &card)) {
+  if (!index_card_parse_turn(dict, size, question->text, sizeof(question->text), &card)) {
     PBL_LOG_WRN("Bad feed turn %d", (int)index);
     return;
   }
@@ -418,73 +519,63 @@ static void prv_feed_turn(IndexApp *app, int32_t index, int32_t count, const cha
   }
 }
 
-// Receiving
-////////////////////////////////////////////////////////////////////////////////
-
-static int32_t prv_tuple_int(const Tuple *t) {
-  if (!t || (t->type != TUPLE_INT && t->type != TUPLE_UINT)) {
-    return 0;
-  }
-  const bool sign = t->type == TUPLE_INT;
-  switch (t->length) {
-    case 1:
-      return sign ? t->value->int8 : t->value->uint8;
-    case 2:
-      return sign ? t->value->int16 : t->value->uint16;
-    case 4:
-      return sign ? t->value->int32 : (int32_t)t->value->uint32;
-    default:
-      return 0;
+//! Asks for the latest feed, again until it could be sent.
+static void prv_request_feed(void *data) {
+  IndexApp *app = data;
+  app->feed_timer = nullptr;
+  if (!prv_send_page(0)) {
+    app->feed_timer = app_timer_register(FEED_RETRY_MS, prv_request_feed, app);
   }
 }
 
-static void prv_received(DictionaryIterator *iter, void *context) {
-  IndexApp *app = context;
-  if (!app->ready) {
-    PBL_LOG_INFO("Phone ready");
-  }
-  app->ready = true;
-  prv_cancel(&app->ready_timer);
-  const Tuple *cmd_tuple = dict_find(iter, KEY_CMD);
-  if (!cmd_tuple) {
-    index_protocol_pump(app); // the handshake's answer
-    return;
-  }
-  const int32_t cmd = prv_tuple_int(cmd_tuple);
-  const int32_t seq = prv_tuple_int(dict_find(iter, KEY_SEQ));
-  const Tuple *id_tuple = dict_find(iter, KEY_ID);
-  const int32_t id = prv_tuple_int(id_tuple);
-  const Tuple *text_tuple = dict_find(iter, KEY_TEXT);
-  // TEXT is used in place: only when it is terminated within the tuple.
-  const bool has_text =
-      text_tuple && text_tuple->type == TUPLE_CSTRING &&
-      strnlen(text_tuple->value->cstring, text_tuple->length) < text_tuple->length;
-  const char *text = has_text ? text_tuple->value->cstring : "";
-  const size_t len = strlen(text);
+// Receiving
+////////////////////////////////////////////////////////////////////////////////
 
+static void prv_answered(IndexApp *app) {
+  prv_end_request(app);
+  app_light_enable_interaction();
+}
+
+//! `data` is followed by INBOX_SLACK zeroed bytes.
+static void prv_received(IndexApp *app, const uint8_t *data, size_t length) {
+  if (length < HEADER_SIZE) {
+    return;
+  }
+  const uint8_t cmd = data[1];
+  const uint8_t *body = data + HEADER_SIZE;
+  const size_t body_size = length - HEADER_SIZE;
   if (cmd == CMD_FEED) {
-    prv_feed_turn(app, seq, id, text, len);
-    index_protocol_pump(app);
+    prv_feed_turn(app, data[2], data[3], body, body_size);
     return;
   }
-  if (!app->request || !id_tuple || id != app->request) {
-    index_protocol_pump(app); // a late reply
-    return;
+  const uint16_t id = data[2] | (data[3] << 8);
+  if (!app->request || id != app->request) {
+    return; // a late reply
   }
+  const char *text = (const char *)body;
   IndexStore *store = app->store;
   switch (cmd) {
-    case CMD_ACK:
-      break; // one RAM spool: nothing to let go early
-    case CMD_RESEND:
-      if (app->spool && seq >= 0 && seq <= app->spool_len) {
-        app->spool_sent = PBL_MIN(app->spool_sent, seq);
+    case CMD_STREAM_SETUP:
+      if (!app->stream_open || app->accepted || body_size < 1) {
+        break;
+      }
+      if (body[0] == VoiceEndpointResultSuccess) {
+        app->accepted = true;
+        prv_cancel(&app->setup_timer);
+        index_protocol_pump(app);
+      } else {
+        PBL_LOG_WRN("Phone refused the recording (%d)", body[0]);
+        app->stream_open = false;
+        audio_endpoint_cancel_transfer(app->request);
+        prv_end_request(app);
+        index_feed_failed(app, "I can't reach your phone");
       }
       break;
-    case CMD_DONE:
-      if (app->spool && !app->recording && seq == app->spool_len) {
-        index_audio_free(app);
-        prv_cancel(&app->end_timer);
-        prv_await_reply(app, REPLY_MS);
+    case CMD_STREAM_STOPPED:
+      if (app->stream_open) {
+        app->stream_open = false; // the endpoint closed it already
+        prv_end_request(app);
+        index_feed_failed(app, "I can't reach your phone");
       }
       break;
     case CMD_QUESTION: {
@@ -501,72 +592,50 @@ static void prv_received(DictionaryIterator *iter, void *context) {
       index_feed_heard(app, text);
       break;
     }
-    case CMD_ANSWER:
-      prv_end_request(app);
-      app_light_enable_interaction();
-      prv_card_item(text, len, &store->answer, app->confirm, sizeof(app->confirm),
-                    &app->confirm_rid);
+    case CMD_ANSWER: {
+      IndexItem *item = &store->answer;
+      IndexCard card = {
+        .text = item->text,
+        .text_size = sizeof(item->text),
+        .confirm = app->confirm,
+        .confirm_size = sizeof(app->confirm),
+      };
+      const bool parsed = index_card_parse(body, body_size, &card);
+      prv_answered(app);
+      if (!parsed) {
+        PBL_LOG_WRN("Bad answer");
+        app->confirm[0] = '\0';
+        index_feed_failed(app, "your phone didn't answer");
+        break;
+      }
+      item->type = card.widget == IndexWidgetNone ? IndexItemReply : IndexItemCard;
+      item->widget = card.widget;
+      app->confirm_rid = card.rid;
+      index_layout_collapse_newlines(item->text);
       index_feed_answered(app);
       break;
+    }
     case CMD_ERROR:
-      prv_end_request(app);
-      app_light_enable_interaction();
+      prv_answered(app);
       index_feed_failed(app, text);
       break;
     default:
       break;
   }
-  index_protocol_pump(app);
-}
-
-static void prv_dropped(AppMessageResult reason, void *context) {
-  PBL_LOG_WRN("Inbox dropped: %d", (int)reason);
-}
-
-//! A failed send counts as sent: the phone asks again for what it lacks.
-static void prv_sent(DictionaryIterator *iter, void *context) {
-  IndexApp *app = context;
-  app->outbox_busy = false;
-  index_protocol_pump(app);
-}
-
-static void prv_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
-  PBL_LOG_WRN("Outbox failed: %d", (int)reason);
-  prv_sent(iter, context);
-}
-
-// Nothing else goes until the phone answers this; resent until it does.
-static void prv_send_ready(void *context) {
-  IndexApp *app = context;
-  app->ready_timer = nullptr;
-  if (app->ready) {
-    return;
-  }
-  DictionaryIterator *iter;
-  if (!app->outbox_busy && app_message_outbox_begin(&iter) == APP_MSG_OK) {
-    prv_int(iter, KEY_READY, 1);
-    prv_send(app);
-  }
-  app->ready_timer = app_timer_register(READY_RETRY_MS, prv_send_ready, app);
 }
 
 void index_protocol_init(IndexApp *app) {
-  app->next_request = 1 + rand() % 30000;
+  app->next_confirm = rand() & 0x7FFF;
   app->page_wanted = -1;
-  app_message_set_context(app);
-  app_message_register_inbox_received(prv_received);
-  app_message_register_inbox_dropped(prv_dropped);
-  app_message_register_outbox_sent(prv_sent);
-  app_message_register_outbox_failed(prv_failed);
-  app_message_open(INBOX_SIZE, OUTBOX_SIZE);
-  prv_send_ready(app);
+  prv_inbox_set_open(true);
+  prv_request_feed(app);
 }
 
 void index_protocol_deinit(IndexApp *app) {
   prv_end_request(app);
   prv_cancel(&app->page_timer);
-  prv_cancel(&app->ready_timer);
-  app_message_deregister_callbacks();
+  prv_cancel(&app->feed_timer);
+  prv_inbox_set_open(false);
 }
 
 #endif

@@ -5,20 +5,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <apps/normal/system/index/index_card.h>
 #include <apps/normal/system/index/index_codec.h>
 #include <apps/normal/system/index/index_history.h>
-#include <apps/normal/system/index/index_json.h>
 #include <apps/normal/system/index/index_layout.h>
 #include <apps/normal/system/index/index_motion.h>
 #include <pbl_test.h>
+#include <pebble/applib/dict.h>
 #include <pebble/graphics/animation/animation.h>
 
-// JSON
+// Cards
 ////////////////////////////////////////////////////////////////////////////////
 
 static char s_text[64];
 static char s_confirm[16];
 static IndexCard s_card;
+static uint8_t s_dict[256];
+static DictionaryIterator s_iter;
 
 PBL_TEST_SETUP(index) {
   s_card = (IndexCard){
@@ -27,119 +30,99 @@ PBL_TEST_SETUP(index) {
     .confirm = s_confirm,
     .confirm_size = sizeof(s_confirm),
   };
+  dict_write_begin(&s_iter, s_dict, sizeof(s_dict));
 }
 
-static bool prv_card(const char *json) {
-  return index_json_parse_card(json, strlen(json), &s_card);
+static bool prv_card(void) {
+  return index_card_parse(s_dict, dict_write_end(&s_iter), &s_card);
 }
 
 PBL_TEST(index, card_plain) {
-  pbl_test_assert(prv_card("{\"widget\":\"\",\"text\":\"Hello there\"}"));
+  dict_write_uint8(&s_iter, IndexCardKeyWidget, IndexWidgetNone);
+  dict_write_cstring(&s_iter, IndexCardKeyText, "Hello there");
+  pbl_test_assert(prv_card());
   pbl_test_assert_eq(s_card.widget, IndexWidgetNone);
   pbl_test_assert_str_eq(s_text, "Hello there");
   pbl_test_assert_str_eq(s_confirm, "");
   pbl_test_assert_eq(s_card.rid, 0);
 }
 
-PBL_TEST(index, card_widgets_and_confirm) {
-  pbl_test_assert(prv_card(" { \"text\" : \"Sent\" , \"widget\" : \"beeper\" } "));
-  pbl_test_assert_eq(s_card.widget, IndexWidgetBeeper);
-  pbl_test_assert(prv_card("{\"widget\":\"reminder\",\"text\":\"x\"}"));
+PBL_TEST(index, card_widget_and_confirm) {
+  dict_write_cstring(&s_iter, IndexCardKeyText, "Allow?");
+  dict_write_uint8(&s_iter, IndexCardKeyWidget, IndexWidgetReminder);
+  dict_write_cstring(&s_iter, IndexCardKeyConfirm, "call_7");
+  dict_write_int32(&s_iter, IndexCardKeyRid, 4021);
+  pbl_test_assert(prv_card());
   pbl_test_assert_eq(s_card.widget, IndexWidgetReminder);
-  pbl_test_assert(prv_card("{\"widget\":\"weather\",\"text\":\"x\"}"));
-  pbl_test_assert_eq(s_card.widget, IndexWidgetNone);
-  pbl_test_assert(
-      prv_card("{\"widget\":\"\",\"text\":\"Allow?\",\"confirm\":\"call_7\",\"rid\":4021}"));
+  pbl_test_assert_str_eq(s_text, "Allow?");
   pbl_test_assert_str_eq(s_confirm, "call_7");
   pbl_test_assert_eq(s_card.rid, 4021);
 }
 
-PBL_TEST(index, card_skips_unknown_values) {
-  pbl_test_assert(
-      prv_card("{\"extra\":{\"a\":[1,2.5e3,{\"b\":null}],\"c\":true},\"text\":\"ok\","
-               "\"n\":-3,\"confirm\":null,\"f\":false}"));
+PBL_TEST(index, card_skips_what_it_does_not_know) {
+  dict_write_cstring(&s_iter, 99, "extra");
+  dict_write_uint8(&s_iter, IndexCardKeyWidget, 77);
+  dict_write_cstring(&s_iter, IndexCardKeyRid, "not a number");
+  dict_write_cstring(&s_iter, IndexCardKeyText, "ok");
+  pbl_test_assert(prv_card());
+  pbl_test_assert_eq(s_card.widget, IndexWidgetNone);
+  pbl_test_assert_eq(s_card.rid, 0);
   pbl_test_assert_str_eq(s_text, "ok");
-  pbl_test_assert_str_eq(s_confirm, "");
-}
-
-PBL_TEST(index, card_escapes) {
-  pbl_test_assert(prv_card("{\"text\":\"a\\nb \\\"q\\\" \\\\ \\/ \\t\"}"));
-  pbl_test_assert_str_eq(s_text, "a\nb \"q\" \\ / \t");
-  // e-acute, euro, and an emoji as a surrogate pair
-  pbl_test_assert(prv_card("{\"text\":\"\\u00e9\\u20AC\\ud83d\\ude00\"}"));
-  pbl_test_assert_str_eq(s_text, "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80");
-  // A lone surrogate becomes U+FFFD; \u0000 is dropped
-  pbl_test_assert(prv_card("{\"text\":\"\\ud83dx\\u0000y\"}"));
-  pbl_test_assert_str_eq(s_text, "\xEF\xBF\xBDxy");
-  // Raw UTF-8 passes through
-  pbl_test_assert(prv_card("{\"text\":\"caf\xC3\xA9\"}"));
-  pbl_test_assert_str_eq(s_text, "caf\xC3\xA9");
 }
 
 PBL_TEST(index, card_truncates_on_character_boundary) {
-  char json[200];
   // 62 ASCII bytes, then a 2-byte character that would end at byte 64: it must be left out.
-  strcpy(json, "{\"text\":\"");
-  for (int i = 0; i < 62; i++) {
-    strcat(json, "a");
-  }
-  strcat(json, "\xC3\xA9tail\"}");
-  pbl_test_assert(prv_card(json));
+  char text[80];
+  memset(text, 'a', 62);
+  strcpy(text + 62, "\xC3\xA9tail");
+  dict_write_cstring(&s_iter, IndexCardKeyText, text);
+  pbl_test_assert(prv_card());
   pbl_test_assert_eq(strlen(s_text), 62);
-  // The same with an escaped character
-  strcpy(json, "{\"text\":\"");
-  for (int i = 0; i < 61; i++) {
-    strcat(json, "a");
-  }
-  strcat(json, "\\u20ac\"}");
-  pbl_test_assert(prv_card(json));
-  pbl_test_assert_eq(strlen(s_text), 61);
 }
 
 PBL_TEST(index, card_malformed) {
-  const char *bad[] = {
-    "",
-    "{",
-    "{}",
-    "[]",
-    "\"text\"",
-    "{\"text\":\"unterminated}",
-    "{\"text\":\"x\",}",
-    "{\"text\":\"x\"} trailing",
-    "{\"text\":\"bad \\q escape\"}",
-    "{\"text\":\"bad \\u12g4\"}",
-    "{\"text\":\"ctl \x01\"}",
-    "{\"text\":5}",
-    "{\"widget\":\"beeper\"}",
-    "{\"text\" \"x\"}",
-    "{\"a\":[[[[[[[[[[[1]]]]]]]]]]],\"text\":\"x\"}",
-    "{\"text\":\"x\",\"rid\":-}",
-    "{\"text\":\"trunc\xC3",
-  };
-  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-    pbl_test_assert_msg(!prv_card(bad[i]), "%s", bad[i]);
-  }
+  // No text
+  dict_write_uint8(&s_iter, IndexCardKeyWidget, IndexWidgetBeeper);
+  pbl_test_assert(!prv_card());
+  // Text that is not a string
+  dict_write_begin(&s_iter, s_dict, sizeof(s_dict));
+  dict_write_int32(&s_iter, IndexCardKeyText, 5);
+  pbl_test_assert(!prv_card());
+  // Text that is not terminated
+  dict_write_begin(&s_iter, s_dict, sizeof(s_dict));
+  dict_write_data(&s_iter, IndexCardKeyText, (const uint8_t *)"abc", 3);
+  s_iter.dictionary->head[0].type = TUPLE_CSTRING;
+  pbl_test_assert(!prv_card());
+  // A tuple that runs past the end
+  dict_write_begin(&s_iter, s_dict, sizeof(s_dict));
+  dict_write_cstring(&s_iter, IndexCardKeyText, "cut short");
+  pbl_test_assert(!index_card_parse(s_dict, dict_write_end(&s_iter) - 4, &s_card));
+  // Nothing at all
+  pbl_test_assert(!index_card_parse(s_dict, 0, &s_card));
+  pbl_test_assert(!index_card_parse(s_dict, 1, &s_card));
 }
 
 PBL_TEST(index, turn) {
   char question[32];
-  const char *json = "[\"What's on today?\",{\"widget\":\"reminder\",\"text\":\"Dentist at 3\"}]";
-  pbl_test_assert(index_json_parse_turn(json, strlen(json), question, sizeof(question), &s_card));
+  dict_write_cstring(&s_iter, IndexCardKeyQuestion, "What's on today?");
+  dict_write_uint8(&s_iter, IndexCardKeyWidget, IndexWidgetReminder);
+  dict_write_cstring(&s_iter, IndexCardKeyText, "Dentist at 3");
+  pbl_test_assert(
+      index_card_parse_turn(s_dict, dict_write_end(&s_iter), question, sizeof(question), &s_card));
   pbl_test_assert_str_eq(question, "What's on today?");
   pbl_test_assert_eq(s_card.widget, IndexWidgetReminder);
   pbl_test_assert_str_eq(s_text, "Dentist at 3");
 
-  const char *bad[] = {
-    "[\"q\"]",
-    "[\"q\",{\"text\":\"a\"},3]",
-    "[1,{\"text\":\"a\"}]",
-    "{\"text\":\"a\"}",
-  };
-  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-    pbl_test_assert_msg(
-        !index_json_parse_turn(bad[i], strlen(bad[i]), question, sizeof(question), &s_card), "%s",
-        bad[i]);
-  }
+  // A card alone is not a turn
+  dict_write_begin(&s_iter, s_dict, sizeof(s_dict));
+  dict_write_cstring(&s_iter, IndexCardKeyText, "a");
+  pbl_test_assert(
+      !index_card_parse_turn(s_dict, dict_write_end(&s_iter), question, sizeof(question), &s_card));
+  // Nor is a question alone
+  dict_write_begin(&s_iter, s_dict, sizeof(s_dict));
+  dict_write_cstring(&s_iter, IndexCardKeyQuestion, "q");
+  pbl_test_assert(
+      !index_card_parse_turn(s_dict, dict_write_end(&s_iter), question, sizeof(question), &s_card));
 }
 
 // ADPCM

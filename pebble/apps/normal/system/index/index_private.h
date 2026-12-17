@@ -3,8 +3,8 @@
 
 #pragma once
 
+#include "index_card.h"
 #include "index_codec.h"
-#include "index_json.h"
 #include "index_layout.h"
 #include "index_motion.h"
 
@@ -18,6 +18,7 @@
 #include <pebble/graphics/animation/animation.h>
 #include <pebble/graphics/ui/layer.h>
 #include <pebble/graphics/ui/window.h>
+#include <pebble/services/voice_endpoint.h>
 
 // Page entries kept: a turn adds two, the oldest go first.
 #define INDEX_CAPACITY 9
@@ -27,10 +28,11 @@
 #define INDEX_NOTICE_SIZE  64
 #define INDEX_WAVE_BARS    31
 
-// 8 kHz 4-bit ADPCM is 4 KB/s. The spool holds the longest recording with two seconds to spare.
+// Speex at 9.8 kbps is 1.3 KB/s with each frame's length byte. The spool holds the longest
+// recording with two seconds to spare.
 #define INDEX_MAX_RECORDING_MS (10 * 1000)
-#define INDEX_SPOOL_SIZE       ((INDEX_MAX_RECORDING_MS / 1000 + 2) * 4096)
-#define INDEX_CHUNK            2000
+#define INDEX_SPOOL_SIZE       ((INDEX_MAX_RECORDING_MS / 1000 + 2) * 1600)
+#define INDEX_FRAME_SAMPLES    320
 
 typedef enum {
   IndexPhaseIdle,
@@ -60,7 +62,7 @@ typedef struct {
   uint32_t staged_mask; //!< turns received
   bool staged_pending;  //!< complete, waiting for the turn to end
   bool staged_latest;   //!< rest on the latest, not at the end
-  char base64[INDEX_CHUNK * 4 / 3 + 4];
+  int16_t frame[INDEX_FRAME_SAMPLES]; //!< the mic frame being encoded
 } IndexStore;
 
 typedef struct {
@@ -139,30 +141,33 @@ typedef struct {
   char clock[12];
 
   // Phone
-  bool ready; //!< the phone answered the handshake: we may write
-  bool outbox_busy;
-  int32_t request; //!< 0: none
-  int32_t next_request;
+  //! 0: none. A recording's is its audio endpoint session, a confirmation's has the top bit set.
+  uint16_t request;
+  uint16_t next_confirm;
   char confirm[INDEX_CONFIRM_SIZE];
   int32_t confirm_rid;
   int16_t feed_offset;
   int16_t page_wanted; //!< -1: none
   AppTimer *page_timer;
-  AppTimer *ready_timer;
+  AppTimer *feed_timer;
   AppTimer *reply_timer;
   bool reply_is_spool;
 
-  // Recording and its spool (app heap, while a request holds it)
+  // Recording: Speex frames, each after its length, spooled (app heap, while a request holds
+  // it) and streamed to the phone as an audio stream voice session
   uint8_t *spool;
   int32_t spool_len;
   int32_t spool_sent;
-  uint64_t end_sent_ms; //!< 0: the end goes once the last chunk has
   bool recording;
+  bool encoding;    //!< holds the Speex encoder
+  bool stream_open; //!< the audio endpoint session is ours to stop
+  bool accepted;    //!< the phone took the voice session: frames may go
+  AudioTransferInfoSpeex transfer_info;
   const char *gesture;
   AppTimer *record_timer;
   AppTimer *poll_timer;
-  AppTimer *end_timer;
-  IndexAdpcm adpcm;
+  AppTimer *drain_timer;
+  AppTimer *setup_timer;
   uint32_t loudest; //!< mean square of the loudest frame since the last poll
   int32_t peak_db10;
   IndexEndpoint endpoint;

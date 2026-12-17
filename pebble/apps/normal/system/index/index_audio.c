@@ -5,35 +5,49 @@
 
 #include "index_private.h"
 
+#include <string.h>
+
 #include <pbl/util/math.h>
 
 #include <pebble/applib/mic_capture.h>
+#include <pebble/services/mic_capture.h>
+#include <pebble/services/voice/voice_speex.h>
 
-static uint8_t *prv_spool_take(void) {
-  return app_malloc(INDEX_SPOOL_SIZE);
-}
+//! A frame's length byte holds no more.
+#define FRAME_MAX 255
 
-static void prv_spool_give(uint8_t *spool) {
-  app_free(spool);
+_Static_assert(INDEX_FRAME_SAMPLES == MIC_CAPTURE_FRAME_SAMPLES, "A mic frame is a Speex frame");
+
+static void prv_release_encoder(IndexApp *app) {
+  if (app->encoding) {
+    app->encoding = false;
+    voice_speex_deinit();
+  }
 }
 
 static void prv_data(const int16_t *samples, size_t count, void *context) {
   IndexApp *app = context;
-  if (!app->recording || !app->spool) {
+  if (!app->recording || !app->spool || count != MIC_CAPTURE_FRAME_SAMPLES) {
     return;
   }
   uint64_t energy = 0;
   for (size_t i = 0; i < count; i++) {
     energy += samples[i] * samples[i];
   }
-  const uint32_t mean = count ? energy / count : 0;
-  app->loudest = PBL_MAX(app->loudest, mean);
-  if (app->spool_len + (int32_t)(count / 4) > INDEX_SPOOL_SIZE) {
+  app->loudest = PBL_MAX(app->loudest, (uint32_t)(energy / count));
+  if (app->spool_len + 1 + FRAME_MAX > INDEX_SPOOL_SIZE) {
     // Full: the poll sees the mic stopped and sends what there is.
     mic_capture_stop();
     return;
   }
-  app->spool_len += index_adpcm_encode(&app->adpcm, samples, count, app->spool + app->spool_len);
+  // The encoder boosts the samples in place.
+  memcpy(app->store->frame, samples, sizeof(app->store->frame));
+  const int len =
+      voice_speex_encode_frame(app->store->frame, app->spool + app->spool_len + 1, FRAME_MAX);
+  if (len > 0) {
+    app->spool[app->spool_len] = len;
+    app->spool_len += 1 + len;
+  }
 }
 
 static void prv_stopped(MicCaptureStopReason reason, void *context) {
@@ -41,31 +55,47 @@ static void prv_stopped(MicCaptureStopReason reason, void *context) {
 }
 
 int index_audio_start(IndexApp *app) {
+  if (!app->encoding) {
+    if (!voice_speex_init()) {
+      return MicCaptureStartErrNoMemory;
+    }
+    app->encoding = true;
+  }
+  if (voice_speex_get_frame_size() != MIC_CAPTURE_FRAME_SAMPLES) {
+    prv_release_encoder(app);
+    return MicCaptureStartErrUnavailable;
+  }
   if (!app->spool) {
-    app->spool = prv_spool_take();
+    app->spool = app_malloc(INDEX_SPOOL_SIZE);
     if (!app->spool) {
+      prv_release_encoder(app);
       return MicCaptureStartErrNoMemory;
     }
   }
   app->spool_len = 0;
-  app->adpcm = (IndexAdpcm){};
+  app->spool_sent = 0;
   app->loudest = 0;
   app->peak_db10 = INDEX_LEVEL_PEAK_START;
   app->endpoint = (IndexEndpoint){};
-  return mic_capture_start((MicCaptureHandlers){.data = prv_data, .stopped = prv_stopped}, app);
+  const int result =
+      mic_capture_start((MicCaptureHandlers){.data = prv_data, .stopped = prv_stopped}, app);
+  if (result != MicCaptureStartOk) {
+    prv_release_encoder(app);
+  }
+  return result;
 }
 
 void index_audio_stop(IndexApp *app) {
   mic_capture_stop();
+  prv_release_encoder(app);
 }
 
 void index_audio_free(IndexApp *app) {
-  mic_capture_stop();
-  if (app->spool) {
-    prv_spool_give(app->spool);
-    app->spool = nullptr;
-  }
+  index_audio_stop(app);
+  app_free(app->spool);
+  app->spool = nullptr;
   app->spool_len = 0;
+  app->spool_sent = 0;
 }
 
 uint32_t index_audio_take_rms(IndexApp *app) {

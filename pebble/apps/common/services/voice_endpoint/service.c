@@ -21,6 +21,9 @@
 #ifdef CONFIG_SERVICE_MIC_STREAM
 #include <pebble/services/mic_stream.h>
 #endif
+#ifdef CONFIG_APP_INDEX
+#include <pebble/apps/system/index.h>
+#endif
 
 PBL_LOG_MODULE_DEFINE(service_voice_endpoint, CONFIG_SERVICE_VOICE_ENDPOINT_LOG_LEVEL);
 
@@ -181,11 +184,16 @@ void voice_endpoint_protocol_msg_callback(struct pbl_pp_session *session, const 
         }
 
         bool app_initiated = (msg->flags.app_initiated == 1);
-#ifdef CONFIG_SERVICE_MIC_STREAM
+#if defined(CONFIG_SERVICE_MIC_STREAM) || defined(CONFIG_APP_INDEX)
         if (msg->session_type == VoiceEndpointSessionTypeAudioStream) {
           if (size >= sizeof(AudioStreamSetupResultMsg)) {
             const AudioStreamSetupResultMsg *stream_msg = (const AudioStreamSetupResultMsg *)data;
+#ifdef CONFIG_SERVICE_MIC_STREAM
             mic_stream_service_handle_setup_result(stream_msg->session_id, result);
+#endif
+#ifdef CONFIG_APP_INDEX
+            index_app_handle_stream_setup_result(stream_msg->session_id, result);
+#endif
           } else {
             PBL_LOG_WRN("Audio stream setup result without a session id");
           }
