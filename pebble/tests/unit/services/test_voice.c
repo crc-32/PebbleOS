@@ -56,7 +56,7 @@ static void prv_assert_transcription(const char *expected) {
   pbl_test_assert_str_eq(buffer, expected);
 }
 
-FAKE_VOID_FUNC(audio_endpoint_add_frame, AudioEndpointSessionId, uint8_t *, uint8_t);
+FAKE_VALUE_FUNC(bool, audio_endpoint_add_frame, AudioEndpointSessionId, uint8_t *, uint8_t);
 FAKE_VOID_FUNC(audio_endpoint_stop_transfer, AudioEndpointSessionId);
 FAKE_VOID_FUNC(audio_endpoint_cancel_transfer, AudioEndpointSessionId);
 FAKE_VALUE_FUNC(bool, mic_manager_acquire, MicClient, MicDataHandlerCB, void *, int16_t *, size_t,

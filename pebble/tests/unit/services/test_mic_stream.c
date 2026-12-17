@@ -135,12 +135,13 @@ AudioEndpointSessionId audio_endpoint_setup_transfer(AudioEndpointStopTransferCa
   return ++s_transfer_session;
 }
 
-void audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
+bool audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
                               uint8_t frame_size) {
   pbl_test_assert_eq(session_id, s_transfer_session);
   pbl_test_assert_eq(frame_size, 25);
   s_frames_sent++;
   s_last_frame_byte = frame[0];
+  return true;
 }
 
 void audio_endpoint_stop_transfer(AudioEndpointSessionId session_id) {

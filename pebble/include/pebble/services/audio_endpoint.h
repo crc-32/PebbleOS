@@ -4,6 +4,7 @@
 #pragma once
 
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 /**
@@ -56,8 +57,9 @@ AudioEndpointSessionId audio_endpoint_setup_transfer(
  * @param session_id Session returned by audio_endpoint_setup_transfer().
  * @param frame Encoded audio data.
  * @param frame_size Size of @p frame in bytes.
+ * @return Whether the frame was queued.
  */
-void audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
+bool audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
                               uint8_t frame_size);
 
 /**

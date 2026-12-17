@@ -137,12 +137,12 @@ AudioEndpointSessionId audio_endpoint_setup_transfer(
   return session_id;
 }
 
-void audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
+bool audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
                               uint8_t frame_size) {
   PBL_ASSERTN(session_id != AUDIO_ENDPOINT_SESSION_INVALID_ID);
 
   if (s_session.id != session_id) {
-    return;
+    return false;
   }
 
   struct pbl_pp_session *comm_session = pbl_pp_session_get_system();
@@ -152,7 +152,7 @@ void audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
   if (!sb) {
     s_dropped_frames++;
     PBL_LOG_DBG("Dropping a frame...");
-    return;
+    return false;
   }
 
   uint8_t header[sizeof(DataTransferMsg) + sizeof(uint8_t) /* frame_size */];
@@ -167,6 +167,7 @@ void audio_endpoint_add_frame(AudioEndpointSessionId session_id, uint8_t *frame,
   pbl_pp_send_buffer_write(sb, header, sizeof(header));
   pbl_pp_send_buffer_write(sb, frame, frame_size);
   pbl_pp_send_buffer_end(sb);
+  return true;
 }
 
 void audio_endpoint_cancel_transfer(AudioEndpointSessionId session_id) {
